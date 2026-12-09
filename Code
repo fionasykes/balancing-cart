@@ -1,0 +1,220 @@
+#include <Arduino.h>
+#include <math.h>
+
+// ME360 V5.2 (automatic start after reset): position-triggered smooth velocity ramps.
+// All distances are inches, speeds inches/sec, unless labeled RPM.
+const float DISTANCE_FT = 10.0;
+const float SAFETY_FACTOR = 0.60;
+const float FORWARD_BRAKE = 8.0;
+const float RETURN_BRAKE = 8.0;
+const float MAX_JERK = 30.0;       // in/s^3, reference only
+const float MAX_RPM = 240.0;
+const float MIN_APPROACH_RPM = 40.0;
+const float POSITION_TOL = 0.5;
+const float STOP_OFFSET = 1.25;   // shared early-stop compensation (inches)
+const float APPROACH_RESERVE = 0.0; // extra distance for slow approach
+const float PWM_SLEW = 200.0;      // PWM units/sec, normal motion
+const float Kp = 1.0, Kff = 0.93;
+const unsigned long TURNAROUND_SETTLE_MS = 1000;
+const unsigned long FINAL_SETTLE_MS = 500;
+const unsigned long START_DELAY_MS = 1000; // delay after setup
+const unsigned long SAMPLE_MS = 50;
+const unsigned long TIMEOUT_MS = 30000;
+const unsigned long STALL_MS = 1000;
+const float STOP_RPM = 3.0;
+const int STALL_PWM = 48;
+
+const int IN1 = 9, IN2 = 10, ENC_A = 2, ENC_B = 3;
+const float WHEEL_DIAMETER = 4.0, CPR = 244.4;
+const float TIPPING_ALPHA = 917.0;
+const float TIPPING_ACCEL = WHEEL_DIAMETER / 2 * TIPPING_ALPHA * PI / 180.0;
+const float MAX_ACCEL = TIPPING_ACCEL * SAFETY_FACTOR;
+const float CIRCUMFERENCE = PI * WHEEL_DIAMETER;
+const float INCHES_PER_COUNT = CIRCUMFERENCE / CPR;
+const float DISTANCE_IN = DISTANCE_FT * 12.0;
+const float MAX_VELOCITY = MAX_RPM * CIRCUMFERENCE / 60.0;
+const float APPROACH_V = MIN_APPROACH_RPM * CIRCUMFERENCE / 60.0;
+
+volatile long encoderCount = 0;
+long previousCount = 0;
+float position = 0, actualRPM = 0, targetRPM = 0;
+float actualAccel = 0, peakAccel = 0, outboundPosition = 0;
+float pwmCommand = 0;
+int direction = 1;
+unsigned long previousTime, startTime, stateStart, phaseStart, quietSince, lastMotion;
+unsigned long readySince = 0;
+float peakV, approachV, upTime, downTime, downDistance;
+
+enum State { WAITING, MOVING, END_RAMP, SETTLING, FINISHED, FAULT };
+enum Phase { RAMP_UP, CRUISE, RAMP_DOWN, APPROACH };
+State state = WAITING;
+Phase phase = RAMP_UP;
+
+void encoderISR() { encoderCount += digitalRead(ENC_B) == HIGH ? 1 : -1; }
+long readEncoder() {
+  noInterrupts(); long n = encoderCount; interrupts(); return n;
+}
+void driveMotor(int dir, int power) {
+  power = constrain(power, 0, 255);
+  if (dir == 1) { digitalWrite(IN2, LOW); analogWrite(IN1, power); }
+  else { digitalWrite(IN1, LOW); analogWrite(IN2, power); }
+}
+void stopMotor() {
+  digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
+  pwmCommand = 0; targetRPM = 0;
+}
+void fault(const __FlashStringHelper *message) {
+  stopMotor(); state = FAULT; Serial.println(message);
+}
+float smooth(float u) {
+  u = constrain(u, 0.0f, 1.0f);
+  return u*u*(3.0f - 2.0f*u);
+}
+// Cubic smoothstep has max acceleration 1.5*dV/T and
+// max absolute jerk 6*dV/T^2. Both bounds determine ramp time.
+float rampTime(float dv, float accelLimit) {
+  dv = fabs(dv);
+  return max(1.5f*dv/accelLimit, sqrtf(6.0f*dv/MAX_JERK));
+}
+float rampDistance(float v0, float v1, float accelLimit) {
+  return 0.5f*(v0+v1)*rampTime(v1-v0, accelLimit);
+}
+void beginLeg(unsigned long now) {
+  float length = direction == 1 ? DISTANCE_IN-position : position;
+  float b = direction == 1 ? FORWARD_BRAKE : RETURN_BRAKE;
+  float reserve = min(APPROACH_RESERVE, length*0.25f);
+  float budget = max(0.0f, length-reserve);
+  // Find a peak that fits acceleration and braking in the available distance.
+  float lo=0, hi=MAX_VELOCITY;
+  for (int i=0; i<24; i++) {
+    float mid=(lo+hi)*0.5f;
+    float endV=min(mid, APPROACH_V);
+    float need=rampDistance(0,mid,MAX_ACCEL)+rampDistance(mid,endV,b);
+    if (need<=budget) lo=mid; else hi=mid;
+  }
+  peakV=lo; approachV=min(peakV,APPROACH_V);
+  upTime=rampTime(peakV,MAX_ACCEL);
+  downTime=rampTime(peakV-approachV,b);
+  downDistance=0.5f*(peakV+approachV)*downTime;
+  phase=RAMP_UP; phaseStart=now; stateStart=now; lastMotion=now;
+  targetRPM=0; pwmCommand=0; state=MOVING;
+  Serial.print(F("Planned peak RPM: ")); Serial.println(peakV*60/CIRCUMFERENCE);
+}
+void setup() {
+  Serial.begin(115200);
+  pinMode(IN1,OUTPUT); pinMode(IN2,OUTPUT); stopMotor();
+  pinMode(ENC_A,INPUT_PULLUP); pinMode(ENC_B,INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(ENC_A),encoderISR,RISING);
+  if (DISTANCE_FT<=0 || SAFETY_FACTOR<=0 || SAFETY_FACTOR>=1 ||
+      FORWARD_BRAKE<=0 || RETURN_BRAKE<=0 || FORWARD_BRAKE>=TIPPING_ACCEL ||
+      RETURN_BRAKE>=TIPPING_ACCEL || MAX_JERK<=0 || MAX_RPM<MIN_APPROACH_RPM ||
+      MIN_APPROACH_RPM<=0 || PWM_SLEW<=0 || STOP_OFFSET<0 ||
+      STOP_OFFSET+POSITION_TOL>=DISTANCE_IN) {
+    fault(F("INVALID SETTINGS")); return;
+  }
+  Serial.println(F("ME360 V5.2 - Automatic start after reset; send s to abort"));
+  Serial.print(F("Distance (ft): ")); Serial.println(DISTANCE_FT);
+  Serial.print(F("Acceleration (in/s^2): ")); Serial.println(MAX_ACCEL);
+  Serial.print(F("Jerk limit (in/s^3): ")); Serial.println(MAX_JERK);
+  Serial.println(F("WARNING: Automatic start in 1 second"));
+  readySince = millis();
+}
+void loop() {
+  while (Serial.available()) {
+    char c=Serial.read();
+    if(c=='s') { fault(F("TEST ABORTED")); return; }
+  }
+  // Nonblocking startup delay: serial abort remains available.
+  if(state==WAITING && millis()-readySince>=START_DELAY_MS) {
+    noInterrupts(); encoderCount=0; interrupts();
+    previousCount=0; position=0; actualRPM=0; actualAccel=0; peakAccel=0;
+    direction=1; startTime=previousTime=millis(); beginLeg(startTime);
+  }
+  if(state==WAITING || state==FINISHED || state==FAULT) return;
+  unsigned long now=millis();
+  if(now-previousTime<SAMPLE_MS) return;
+  float dt=(now-previousTime)*0.001f; previousTime=now;
+  if(dt>0.25f) { fault(F("CONTROL TIMING FAULT")); return; }
+  long count=readEncoder(), delta=count-previousCount; previousCount=count;
+  position=count*INCHES_PER_COUNT;
+  float oldRPM=actualRPM;
+  actualRPM=0.5f*actualRPM+0.5f*(delta*60.0f/(CPR*dt));
+  actualAccel=(actualRPM-oldRPM)*CIRCUMFERENCE/(60.0f*dt);
+  peakAccel=max(peakAccel,fabs(actualAccel));
+  if(delta!=0) lastMotion=now;
+  if(now-stateStart>TIMEOUT_MS) { fault(F("TIMEOUT")); return; }
+
+  if(state==MOVING) {
+    float remaining=direction==1 ? DISTANCE_IN-position : position;
+    float reserve=min(APPROACH_RESERVE,DISTANCE_IN*0.25f);
+    float t=(now-phaseStart)*0.001f;
+    float v=0;
+    if(phase==RAMP_UP) {
+      v=peakV*smooth(t/max(upTime,0.001f));
+      if(t>=upTime) { phase=CRUISE; phaseStart=now; }
+    } else if(phase==CRUISE) {
+      v=peakV;
+      // Position trigger includes a reserve for tracking error and approach.
+      if(remaining<=downDistance+reserve) { phase=RAMP_DOWN; phaseStart=now; }
+    } else if(phase==RAMP_DOWN) {
+      v=peakV+(approachV-peakV)*smooth(t/max(downTime,0.001f));
+      if(t>=downTime) { phase=APPROACH; phaseStart=now; }
+    } else { v=approachV; }
+    targetRPM=v*60/CIRCUMFERENCE;
+    // Do not enter the endpoint at high speed if tracking has failed.
+    if(remaining<=POSITION_TOL+STOP_OFFSET) {
+      if(fabs(actualRPM)>MIN_APPROACH_RPM+10 || targetRPM>MIN_APPROACH_RPM+10) {
+        fault(F("ENDPOINT SPEED FAULT")); return;
+      }
+      state=END_RAMP; stateStart=now; targetRPM=0;
+    } else {
+      float desiredPWM=constrain(Kff*targetRPM+Kp*(targetRPM-direction*actualRPM),0.0f,255.0f);
+      pwmCommand+=constrain(desiredPWM-pwmCommand,-PWM_SLEW*dt,PWM_SLEW*dt);
+      driveMotor(direction,(int)pwmCommand);
+      // Stop rather than boost a stalled motor unexpectedly.
+      if(pwmCommand<STALL_PWM || targetRPM<15) lastMotion=now;
+      if(now-lastMotion>=STALL_MS) { fault(F("STALL: no encoder movement")); return; }
+    }
+  }
+  if(state==END_RAMP) {
+    // Low-speed endpoint only: taper drive instead of cutting it instantly.
+    // This is a PWM fade, NOT a guaranteed physical jerk limit.
+    pwmCommand=max(0.0f,pwmCommand-PWM_SLEW*dt);
+    driveMotor(direction,(int)pwmCommand);
+    if(pwmCommand<1.0f) {
+      stopMotor(); state=SETTLING; stateStart=quietSince=now;
+    }
+  } else if(state==SETTLING) {
+    stopMotor();
+    if(delta!=0 || fabs(actualRPM)>STOP_RPM) quietSince=now;
+    unsigned long pause=direction==1 ? TURNAROUND_SETTLE_MS : FINAL_SETTLE_MS;
+    if(now-quietSince>=pause) {
+      if(direction==1) {
+        outboundPosition=position;
+        if(fabs(DISTANCE_IN-position)>POSITION_TOL) Serial.println(F("WARNING: outbound outside tolerance"));
+        if(position<=POSITION_TOL) { fault(F("INVALID RETURN DISTANCE")); return; }
+        direction=-1; beginLeg(now);
+      } else {
+        state=FINISHED;
+        Serial.println(F("TEST COMPLETE"));
+        Serial.print(F("Cycle time (s): ")); Serial.println((now-startTime)*0.001f);
+        Serial.print(F("Target distance (in): ")); Serial.println(DISTANCE_IN);
+        Serial.print(F("Outbound distance (in): ")); Serial.println(outboundPosition);
+        Serial.print(F("Outbound error (in): ")); Serial.println(fabs(DISTANCE_IN-outboundPosition));
+        Serial.print(F("Final position (in): ")); Serial.println(position);
+        Serial.print(F("Return error (in): ")); Serial.println(fabs(position));
+        Serial.print(F("Final encoder count: ")); Serial.println(count);
+        Serial.print(F("Peak estimated abs acceleration (in/s^2): ")); Serial.println(peakAccel);
+        Serial.print(F("Position tolerance: "));
+        if(fabs(position)<=POSITION_TOL && fabs(DISTANCE_IN-outboundPosition)<=POSITION_TOL) Serial.println(F("PASS"));
+        else Serial.println(F("FAIL"));
+        return;
+      }
+    }
+  }
+  Serial.print(F("Target_RPM:")); Serial.print(direction*targetRPM);
+  Serial.print(F("\tActual_RPM:")); Serial.print(actualRPM);
+  Serial.print(F("\tPWM:")); Serial.print(pwmCommand);
+  Serial.print(F("\tPosition_in:")); Serial.print(position);
+  Serial.print(F("\tActual_Accel:")); Serial.println(actualAccel);
+}
